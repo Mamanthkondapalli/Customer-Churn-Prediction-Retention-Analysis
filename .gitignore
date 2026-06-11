@@ -1,0 +1,10 @@
+data/raw/
+data/processed/
+data/bi_database.db
+reports/figures/
+reports/kpi_summary.txt
+__pycache__/
+*.pyc
+.venv/
+.vscode/
+.idea/
