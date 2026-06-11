@@ -2,7 +2,6 @@
 # # Customer Churn — EDA & Modelling (notebook view)
 # Companion notebook to `src/churn_pipeline.py`. The pipeline is the source of
 # truth; this notebook is for interactive EDA + narrative.
-# COPILOT: expand each `# %%` cell from its spec comment.
 
 # %%
 # SETUP: import pandas, numpy, matplotlib, seaborn; read data/customers.csv.
