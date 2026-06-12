@@ -8,74 +8,153 @@ Usage: python src/churn_pipeline.py
 """
 from __future__ import annotations
 import os
-import numpy as np, pandas as pd, matplotlib
+import logging
+from pathlib import Path
+from typing import Any
+
+import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import StandardScaler, OneHotEncoder
+import numpy as np
+import pandas as pd
 from sklearn.compose import ColumnTransformer
-from sklearn.pipeline import Pipeline
-from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score, roc_auc_score, classification_report
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, classification_report, roc_auc_score
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
-ROOT = os.path.join(os.path.dirname(__file__), "..")
-DATA = os.path.join(ROOT, "data", "customers.csv")
-REP = os.path.join(ROOT, "reports"); FIG = os.path.join(REP, "figures")
-os.makedirs(FIG, exist_ok=True)
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+log = logging.getLogger(__name__)
 
-df = pd.read_csv(DATA)
+ROOT = Path(__file__).parent.parent
+NUMERIC_FEATURES = [
+    "tenure_months", "monthly_charges", "total_charges", "support_calls",
+    "num_addon_services", "charges_per_month_tenure", "is_senior",
+    "has_partner", "high_support", "new_customer",
+]
+CATEGORICAL_FEATURES = ["contract_type", "payment_method", "internet_service"]
 
-# --- feature engineering ---------------------------------------------------
-df["charges_per_month_tenure"] = df["total_charges"] / df["tenure_months"].clip(lower=1)
-df["high_support"] = (df["support_calls"] >= 3).astype(int)
-df["new_customer"] = (df["tenure_months"] <= 6).astype(int)
 
-num = ["tenure_months", "monthly_charges", "total_charges", "support_calls",
-       "num_addon_services", "charges_per_month_tenure", "is_senior",
-       "has_partner", "high_support", "new_customer"]
-cat = ["contract_type", "payment_method", "internet_service"]
-X, y = df[num + cat], df["churn"]
-Xtr, Xte, ytr, yte = train_test_split(X, y, test_size=0.25, random_state=42, stratify=y)
+def load_and_engineer(data_path: str | Path) -> pd.DataFrame:
+    df = pd.read_csv(data_path)
+    df["charges_per_month_tenure"] = df["total_charges"] / df["tenure_months"].clip(lower=1)
+    df["high_support"] = (df["support_calls"] >= 3).astype(int)
+    df["new_customer"] = (df["tenure_months"] <= 6).astype(int)
+    log.info("Loaded %d rows, churn rate %.1f%%", len(df), df["churn"].mean() * 100)
+    return df
 
-pre = ColumnTransformer([("n", StandardScaler(), num),
-                         ("c", OneHotEncoder(handle_unknown="ignore"), cat)])
 
-models = {
-    "LogisticRegression": LogisticRegression(max_iter=1000),
-    "RandomForest": RandomForestClassifier(n_estimators=300, max_depth=12,
-                    min_samples_leaf=15, n_jobs=-1, random_state=42),
-}
-lines, fitted = [], {}
-for name, clf in models.items():
-    pipe = Pipeline([("pre", pre), ("clf", clf)]).fit(Xtr, ytr)
-    pred, proba = pipe.predict(Xte), pipe.predict_proba(Xte)[:, 1]
-    acc, auc = accuracy_score(yte, pred), roc_auc_score(yte, proba)
-    lines.append(f"{name}: accuracy={acc:.3f}  roc_auc={auc:.3f}")
-    lines.append(classification_report(yte, pred, digits=3))
-    fitted[name] = pipe
-    print(lines[-2])
+def build_preprocessor() -> ColumnTransformer:
+    return ColumnTransformer([
+        ("num", StandardScaler(), NUMERIC_FEATURES),
+        ("cat", OneHotEncoder(handle_unknown="ignore"), CATEGORICAL_FEATURES),
+    ])
 
-with open(os.path.join(REP, "metrics.txt"), "w") as f:
-    f.write("\n".join(lines))
 
-# --- feature importance (RF) ----------------------------------------------
-rf = fitted["RandomForest"]
-names = num + list(rf.named_steps["pre"].named_transformers_["c"].get_feature_names_out(cat))
-imp = (pd.DataFrame({"feature": names, "importance": rf.named_steps["clf"].feature_importances_})
-       .sort_values("importance", ascending=False))
-imp.to_csv(os.path.join(REP, "feature_importance.csv"), index=False)
-plt.figure(figsize=(8, 6)); top = imp.head(12).iloc[::-1]
-plt.barh(top.feature, top.importance, color="#4C78A8"); plt.title("Churn drivers (RF importance)")
-plt.tight_layout(); plt.savefig(os.path.join(FIG, "feature_importance.png"), dpi=120); plt.close()
+def train_and_evaluate(
+    X_train: pd.DataFrame, y_train: pd.Series,
+    X_test: pd.DataFrame, y_test: pd.Series,
+) -> tuple[dict[str, Pipeline], dict[str, dict[str, float]]]:
+    pre = build_preprocessor()
+    model_specs: dict[str, Any] = {
+        "LogisticRegression": LogisticRegression(max_iter=1000),
+        "RandomForest": RandomForestClassifier(
+            n_estimators=300, max_depth=12, min_samples_leaf=15,
+            n_jobs=-1, random_state=42,
+        ),
+    }
+    fitted: dict[str, Pipeline] = {}
+    metrics: dict[str, dict[str, float]] = {}
+    for name, clf in model_specs.items():
+        pipe = Pipeline([("pre", pre), ("clf", clf)]).fit(X_train, y_train)
+        pred = pipe.predict(X_test)
+        proba = pipe.predict_proba(X_test)[:, 1]
+        acc = accuracy_score(y_test, pred)
+        auc = roc_auc_score(y_test, proba)
+        metrics[name] = {"accuracy": round(acc, 4), "roc_auc": round(auc, 4)}
+        fitted[name] = pipe
+        log.info("%s — accuracy=%.3f  roc_auc=%.3f", name, acc, auc)
+        log.info("\n%s", classification_report(y_test, pred, digits=3))
+    return fitted, metrics
 
-# --- high-risk segmentation ------------------------------------------------
-df["churn_proba"] = rf.predict_proba(X)[:, 1]
-df["risk"] = pd.cut(df["churn_proba"], [0, .3, .6, 1], labels=["Low", "Medium", "High"])
-seg = (df.groupby("contract_type", observed=True)
-       .agg(customers=("customer_id", "count"), churn_rate=("churn", "mean"),
-            avg_proba=("churn_proba", "mean"), high_risk=("risk", lambda s: (s == "High").sum()))
-       .round(3).sort_values("churn_rate", ascending=False))
-seg.to_csv(os.path.join(REP, "high_risk_segments.csv"))
-print("\nRisk bands:", df["risk"].value_counts().to_dict())
-print("Saved metrics, importance, segments to reports/.")
+
+def save_metrics(metrics: dict[str, dict[str, float]], reports_dir: Path) -> None:
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    lines = [f"{name}: {m}" for name, m in metrics.items()]
+    (reports_dir / "metrics.txt").write_text("\n".join(lines))
+    log.info("Metrics saved → %s", reports_dir / "metrics.txt")
+
+
+def save_feature_importance(
+    fitted: dict[str, Pipeline], reports_dir: Path
+) -> pd.DataFrame:
+    rf = fitted["RandomForest"]
+    cat_names = list(
+        rf.named_steps["pre"].named_transformers_["cat"].get_feature_names_out(CATEGORICAL_FEATURES)
+    )
+    all_names = NUMERIC_FEATURES + cat_names
+    imp = pd.DataFrame({
+        "feature": all_names,
+        "importance": rf.named_steps["clf"].feature_importances_,
+    }).sort_values("importance", ascending=False)
+    imp.to_csv(reports_dir / "feature_importance.csv", index=False)
+
+    fig_dir = reports_dir / "figures"
+    fig_dir.mkdir(exist_ok=True)
+    top = imp.head(12).iloc[::-1]
+    plt.figure(figsize=(8, 6))
+    plt.barh(top["feature"], top["importance"], color="#4C78A8")
+    plt.title("Top churn drivers (Random Forest importance)")
+    plt.tight_layout()
+    plt.savefig(fig_dir / "feature_importance.png", dpi=120)
+    plt.close()
+    return imp
+
+
+def segment_customers(df: pd.DataFrame, fitted: dict[str, Pipeline]) -> pd.DataFrame:
+    X = df[NUMERIC_FEATURES + CATEGORICAL_FEATURES]
+    df = df.copy()
+    df["churn_proba"] = fitted["RandomForest"].predict_proba(X)[:, 1]
+    df["risk"] = pd.cut(df["churn_proba"], [0, 0.3, 0.6, 1.0], labels=["Low", "Medium", "High"])
+    return df
+
+
+def save_segments(df: pd.DataFrame, reports_dir: Path) -> pd.DataFrame:
+    seg = (
+        df.groupby("contract_type", observed=True)
+        .agg(
+            customers=("customer_id", "count"),
+            churn_rate=("churn", "mean"),
+            avg_proba=("churn_proba", "mean"),
+            high_risk=("risk", lambda s: (s == "High").sum()),
+        )
+        .round(3)
+        .sort_values("churn_rate", ascending=False)
+    )
+    seg.to_csv(reports_dir / "high_risk_segments.csv")
+    log.info("Risk bands: %s", df["risk"].value_counts().to_dict())
+    return seg
+
+
+def run(data_path: str | Path = ROOT / "data" / "customers.csv",
+        reports_dir: str | Path = ROOT / "reports") -> dict:
+    reports_dir = Path(reports_dir)
+    df = load_and_engineer(data_path)
+    X = df[NUMERIC_FEATURES + CATEGORICAL_FEATURES]
+    y = df["churn"]
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.25, random_state=42, stratify=y
+    )
+    fitted, metrics = train_and_evaluate(X_train, y_train, X_test, y_test)
+    save_metrics(metrics, reports_dir)
+    save_feature_importance(fitted, reports_dir)
+    df = segment_customers(df, fitted)
+    save_segments(df, reports_dir)
+    log.info("Pipeline complete.")
+    return {"metrics": metrics, "n_customers": len(df)}
+
+
+if __name__ == "__main__":
+    run()

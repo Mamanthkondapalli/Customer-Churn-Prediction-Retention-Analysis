@@ -23,9 +23,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=10000)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--out", type=str, default=None)
     a = ap.parse_args()
     rng = np.random.default_rng(a.seed)
     n = a.n
+    global OUT
+    if a.out:
+        OUT = a.out
 
     tenure = rng.integers(0, 73, n)                       # months
     contract = rng.choice(CONTRACTS, n, p=[0.55, 0.25, 0.20])
